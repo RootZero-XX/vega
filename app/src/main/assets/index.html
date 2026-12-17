@@ -1,0 +1,823 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>//idZero Vega</title>
+
+<style>
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #020403;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: none;
+}
+
+canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* Scanline tipis & vignette halus ala terminal/monitor */
+body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background:
+    repeating-linear-gradient(
+      to bottom,
+      rgba(0, 255, 65, 0.035) 0px,
+      rgba(0, 255, 65, 0.035) 1px,
+      transparent 1px,
+      transparent 4px
+    ),
+    radial-gradient(
+      circle at center,
+      rgba(2, 4, 3, 0) 52%,
+      rgba(0, 0, 0, 0.58) 100%
+    );
+  z-index: 2;
+}
+</style>
+</head>
+
+<body>
+<canvas id="matrix"></canvas>
+
+<script>
+const canvas = document.getElementById("matrix");
+const ctx = canvas.getContext("2d");
+
+const FONT = 17;
+const CHARS = "01ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const JP_CHARS = "アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン";
+const MATRIX_GREEN = "#00ff41";
+const GLITCH_RED = "#ff2a3c";
+
+const BINARY_SPEED = 0.8;
+const BINARY_CHARS = "01";
+const LETTER_GAP = FONT * 2.1;
+
+const COLLAPSE_MIN = 0.35;
+const COLLAPSE_MAX = 0.65;
+
+let W, H, COLS, ROWS;
+let drops = [];
+let jpDrops = [];
+let binaryDrops = [];
+let extraDrops = [];
+let ghostDrops = [];
+let edgeDrops = [];
+let ripples = [];
+
+let cycle = null;
+let nextCycle = 0;
+let tapTimes = [];
+let manualGlitchUntil = 0;
+let sweepY = -20;
+
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+
+  COLS = Math.floor(W / FONT);
+  ROWS = Math.floor(H / FONT);
+
+  ctx.font = FONT + "px monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  const dropCount = Math.max(1, Math.floor(COLS * 0.55));
+  drops = Array.from({ length: dropCount }, () => ({
+    x: Math.random() * W,
+    y: Math.random() * -ROWS,
+    speed: (0.35 + Math.random() * 0.85) * 0.9
+  }));
+
+  const baseJpCount = Math.max(1, Math.floor(COLS * 0.30));
+  const jpCount = Math.ceil(baseJpCount * 1.30);
+  jpDrops = Array.from({ length: jpCount }, () => ({
+    x: Math.random() * W,
+    y: Math.random() * -ROWS,
+    speed: 0.35 + Math.random() * 0.85
+  }));
+
+  binaryDrops = [
+    {
+      x: Math.floor(COLS * 0.30) * FONT + FONT / 2,
+      y: -Math.random() * ROWS,
+      offset: 0
+    },
+    {
+      x: Math.floor(COLS * 0.70) * FONT + FONT / 2,
+      y: -Math.random() * ROWS,
+      offset: 1
+    }
+  ];
+
+  const marginW = Math.max(FONT * 1.5, W * 0.11);
+  edgeDrops = [
+    {
+      x: marginW * 0.55,
+      y: -Math.random() * H,
+      speed: 0.24 + Math.random() * 0.14,
+      trail: 9,
+      offset: 0
+    },
+    {
+      x: W - marginW * 0.55,
+      y: -Math.random() * H,
+      speed: 0.24 + Math.random() * 0.14,
+      trail: 9,
+      offset: 1
+    }
+  ];
+
+  const extraCount = Math.max(1, Math.floor(COLS * 0.23));
+  extraDrops = Array.from({ length: extraCount }, () => ({
+    x: Math.random() * W,
+    y: -Math.random() * H,
+    speed: 0.65 + Math.random() * 0.75,
+    trail: 4 + Math.floor(Math.random() * 3)
+  }));
+
+  const ghostCount = Math.max(2, Math.floor(COLS * 0.16));
+  ghostDrops = Array.from({ length: ghostCount }, () => ({
+    x: Math.random() * W,
+    y: -Math.random() * H,
+    speed: 0.18 + Math.random() * 0.20,
+    trail: 8 + Math.floor(Math.random() * 6),
+    brightness: 0.25 + Math.random() * 0.20
+  }));
+
+  sweepY = -20;
+  cycle = null;
+  nextCycle = performance.now() + 3000;
+}
+
+window.addEventListener("resize", resize);
+resize();
+
+function triggerFiveTapGlitch(now) {
+  manualGlitchUntil = now + 750;
+}
+
+function spawnRipple(clientX, clientY, now) {
+  const particles = Array.from({ length: 10 }, (_, idx) => {
+    const angle = (Math.PI * 2 * idx) / 10 + (Math.random() - 0.5) * 0.25;
+    return {
+      angle,
+      dist: 6 + Math.random() * 8,
+      speed: 0.045 + Math.random() * 0.03,
+      char: randomChar()
+    };
+  });
+
+  ripples.push({
+    x: clientX,
+    y: clientY,
+    start: now,
+    duration: 550,
+    particles
+  });
+
+  tapTimes.push(now);
+  tapTimes = tapTimes.filter(t => now - t <= 380);
+
+  if (tapTimes.length >= 5) {
+    triggerFiveTapGlitch(now);
+    tapTimes = [];
+  }
+}
+
+window.addEventListener("pointerdown", (e) => {
+  spawnRipple(e.clientX, e.clientY, performance.now());
+});
+
+function randomChar() {
+  return CHARS[Math.floor(Math.random() * CHARS.length)];
+}
+
+function randomJpChar() {
+  return JP_CHARS[Math.floor(Math.random() * JP_CHARS.length)];
+}
+
+function drawSweepPulse() {
+  ctx.save();
+  const bandH = 4;
+  const grad = ctx.createLinearGradient(0, sweepY - bandH, 0, sweepY + bandH);
+  grad.addColorStop(0, "rgba(0, 255, 65, 0)");
+  grad.addColorStop(0.5, "rgba(0, 255, 65, 0.05)");
+  grad.addColorStop(1, "rgba(0, 255, 65, 0)");
+
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, sweepY - bandH, W, bandH * 2);
+
+  ctx.globalAlpha = 0.16;
+  ctx.strokeStyle = MATRIX_GREEN;
+  ctx.lineWidth = 0.5;
+  ctx.beginPath();
+  ctx.moveTo(0, sweepY);
+  ctx.lineTo(W, sweepY);
+  ctx.stroke();
+  ctx.restore();
+
+  sweepY += 13.5;
+  if (sweepY > H + 20) {
+    sweepY = -20;
+  }
+}
+
+function drawChar(char, x, y, alpha = 1) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = MATRIX_GREEN;
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = "transparent";
+  ctx.fillText(char, x, y);
+  ctx.restore();
+}
+
+function drawWordChar(char, x, y, alpha = 1, customSize = FONT, glitch = false, redGlitch = false) {
+  ctx.save();
+  let gx = x;
+  let gy = y;
+
+  if (glitch || redGlitch) {
+    const ampX = redGlitch ? 18 : 4;
+    const ampY = redGlitch ? 4 : 2;
+    gx += (Math.random() - 0.5) * ampX;
+    gy += (Math.random() - 0.5) * ampY;
+  }
+
+  ctx.globalAlpha = alpha;
+  ctx.font = customSize + "px monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  if (redGlitch) {
+    ctx.save();
+    ctx.globalAlpha = alpha * 0.65;
+    ctx.fillStyle = GLITCH_RED;
+    ctx.fillText(char, gx - 6, gy);
+    ctx.fillText(char, gx + 6, gy);
+    ctx.restore();
+  }
+
+  ctx.lineWidth = 0.7;
+  ctx.strokeStyle = redGlitch ? "#7f0010" : "#007f28";
+  ctx.strokeText(char, gx, gy);
+
+  ctx.shadowBlur = redGlitch ? 20 : (glitch ? 14 : 8);
+  ctx.shadowColor = redGlitch ? GLITCH_RED : MATRIX_GREEN;
+
+  ctx.fillStyle = redGlitch ? "#ff9aa2" : (glitch ? "#b8ffca" : MATRIX_GREEN);
+  ctx.fillText(char, gx, gy);
+  ctx.restore();
+}
+
+function drawFiveTapGlitchOverlay(now) {
+  if (now >= manualGlitchUntil) return;
+
+  const remaining = (manualGlitchUntil - now) / 750;
+  ctx.save();
+
+  ctx.globalAlpha = remaining * 0.20;
+  ctx.fillStyle = GLITCH_RED;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.globalAlpha = remaining * 0.72;
+  for (let i = 0; i < 8; i++) {
+    const sy = Math.random() * H;
+    const sh = 2 + Math.random() * 8;
+    const sx = (Math.random() - 0.5) * 40;
+    ctx.fillStyle = i % 2 === 0 ? GLITCH_RED : "#ff858f";
+    ctx.fillRect(sx, sy, W, sh);
+  }
+
+  const errSize = Math.min(72, Math.max(40, Math.round(W * 0.16)));
+  const errX = W * 0.5 + (Math.random() - 0.5) * 20;
+  const errY = H * 0.5 + (Math.random() - 0.5) * 10;
+  const boxW = Math.min(W * 0.84, errSize * 4.2);
+  const boxH = errSize * 1.35;
+
+  ctx.globalAlpha = Math.min(1, remaining * 1.5);
+  ctx.fillStyle = "rgba(18, 1, 4, 0.88)";
+  ctx.fillRect(errX - boxW / 2, errY - boxH / 2, boxW, boxH);
+
+  ctx.strokeStyle = GLITCH_RED;
+  ctx.lineWidth = 2;
+  ctx.strokeRect(errX - boxW / 2, errY - boxH / 2, boxW, boxH);
+
+  ctx.font = `900 ${errSize}px monospace`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  ctx.save();
+  ctx.globalAlpha = 0.65;
+  ctx.fillStyle = GLITCH_RED;
+  ctx.fillText("ERROR", errX - 8, errY + 2);
+  ctx.fillText("ERROR", errX + 8, errY + 2);
+  ctx.restore();
+
+  ctx.shadowColor = GLITCH_RED;
+  ctx.shadowBlur = 24;
+  ctx.strokeStyle = "#7f0010";
+  ctx.lineWidth = 1.5;
+  ctx.strokeText("ERROR", errX, errY + 2);
+
+  ctx.fillStyle = "#ffe5e8";
+  ctx.fillText("ERROR", errX, errY + 2);
+  ctx.restore();
+}
+
+function drawGhostChar(char, x, y, alpha = 1) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = "#00ff41";
+  ctx.shadowColor = "#00ff41";
+  ctx.shadowBlur = 12;
+  ctx.fillText(char, x, y);
+  ctx.restore();
+}
+
+function drawJpRain() {
+  for (let i = 0; i < jpDrops.length; i++) {
+    const y = jpDrops[i].y * FONT;
+    drawChar(randomJpChar(), jpDrops[i].x, y, 0.58);
+    jpDrops[i].y += jpDrops[i].speed;
+    if (jpDrops[i].y * FONT > H && Math.random() > 0.975) {
+      jpDrops[i].x = Math.random() * W;
+      jpDrops[i].y = Math.random() * -20;
+      jpDrops[i].speed = 0.35 + Math.random() * 0.85;
+    }
+  }
+}
+
+function drawRandomRain() {
+  for (let i = 0; i < drops.length; i++) {
+    const y = drops[i].y * FONT;
+    drawChar(randomChar(), drops[i].x, y, 0.58);
+    drops[i].y += drops[i].speed;
+    if (drops[i].y * FONT > H && Math.random() > 0.975) {
+      drops[i].x = Math.random() * W;
+      drops[i].y = Math.random() * -20;
+      drops[i].speed = (0.35 + Math.random() * 0.85) * 0.9;
+    }
+  }
+}
+
+function drawBinaryRain() {
+  for (const drop of binaryDrops) {
+    for (let j = 10; j >= 0; j--) {
+      const charY = drop.y - j * FONT;
+      if (charY < 0 || charY > H) continue;
+      const char = BINARY_CHARS[(drop.offset + j) % 2];
+      const alpha = 0.75 * (1 - j / 12);
+      drawChar(char, drop.x, charY, alpha);
+    }
+    drawChar("1", drop.x, drop.y, 1);
+    drop.y += BINARY_SPEED * FONT;
+    drop.offset = (drop.offset + 1) % 2;
+    if (drop.y > H + FONT * 11) {
+      drop.y = -Math.random() * ROWS * FONT;
+      drop.offset = Math.floor(Math.random() * 2);
+    }
+  }
+}
+
+function drawEdgeRain() {
+  for (const stream of edgeDrops) {
+    for (let j = stream.trail; j >= 0; j--) {
+      const y = stream.y - j * FONT;
+      if (y < -FONT || y > H + FONT) continue;
+      const char = BINARY_CHARS[(stream.offset + j) % 2];
+      const alpha = (0.12 + (1 - j / (stream.trail + 1)) * 0.36);
+      drawChar(char, stream.x, y, alpha);
+    }
+    stream.y += stream.speed * FONT;
+    stream.offset = (stream.offset + 1) % 2;
+    if (stream.y > H + (stream.trail + 2) * FONT) {
+      stream.y = -Math.random() * H;
+      stream.speed = 0.24 + Math.random() * 0.14;
+      stream.offset = Math.floor(Math.random() * 2);
+    }
+  }
+}
+
+function drawExtraRain() {
+  for (const stream of extraDrops) {
+    const headY = stream.y;
+    for (let j = stream.trail; j >= 1; j--) {
+      const y = headY - j * FONT;
+      if (y < -FONT || y > H + FONT) continue;
+      const alpha = 0.15 + (1 - j / (stream.trail + 1)) * 0.55;
+      drawChar(randomChar(), stream.x, y, alpha);
+    }
+    if (headY >= -FONT && headY <= H + FONT) {
+      drawChar(randomChar(), stream.x, headY, 1);
+    }
+    stream.y += stream.speed * FONT;
+    if (stream.y > H + (stream.trail + 2) * FONT) {
+      stream.y = -Math.random() * H;
+      stream.x = Math.random() * W;
+      stream.speed = 0.65 + Math.random() * 0.75;
+      stream.trail = 4 + Math.floor(Math.random() * 3);
+    }
+  }
+}
+
+function drawGhostRain() {
+  for (const stream of ghostDrops) {
+    const headY = stream.y;
+    for (let j = stream.trail; j >= 1; j--) {
+      const y = headY - j * FONT;
+      if (y < -FONT || y > H + FONT) continue;
+      const fade = 1 - j / (stream.trail + 1);
+      const alpha = stream.brightness * fade * 0.75;
+      drawGhostChar(randomChar(), stream.x, y, alpha);
+    }
+    if (headY >= -FONT && headY <= H + FONT) {
+      drawGhostChar(randomChar(), stream.x, headY, stream.brightness);
+    }
+    stream.y += stream.speed * FONT;
+    if (stream.y > H + (stream.trail + 2) * FONT) {
+      stream.y = -Math.random() * H;
+      stream.x = Math.random() * W;
+      stream.speed = 0.18 + Math.random() * 0.20;
+      stream.trail = 8 + Math.floor(Math.random() * 6);
+      stream.brightness = 0.25 + Math.random() * 0.20;
+    }
+  }
+}
+
+function drawRipples(now) {
+  for (let i = ripples.length - 1; i >= 0; i--) {
+    const r = ripples[i];
+    const elapsed = now - r.start;
+    if (elapsed >= r.duration) {
+      ripples.splice(i, 1);
+      continue;
+    }
+    const progress = elapsed / r.duration;
+    const alpha = (1 - progress) * 0.75;
+    for (const p of r.particles) {
+      const dist = p.dist + elapsed * p.speed;
+      const px = r.x + Math.cos(p.angle) * dist;
+      const py = r.y + Math.sin(p.angle) * dist;
+      drawChar(p.char, px, py, alpha);
+    }
+  }
+}
+
+function makeWord(text, y, startX, rightAligned = false) {
+  const spacing = LETTER_GAP;
+  let firstX = startX;
+  if (rightAligned) {
+    firstX = startX - (text.length - 1) * spacing;
+  }
+  const letters = [];
+  for (let i = 0; i < text.length; i++) {
+    letters.push({
+      char: text[i],
+      x: firstX + i * spacing,
+      delay: i * 85 + Math.random() * 35,
+      duration: 1900 + Math.random() * 350,
+      fallSpeed: COLLAPSE_MIN + Math.random() * (COLLAPSE_MAX - COLLAPSE_MIN),
+      fallDelay: Math.random() * 120
+    });
+  }
+  return { text, y, letters };
+}
+
+function makeCenterEmblem() {
+  const baseScale = Math.min(1, W / 420);
+  const scale = baseScale * 0.92;
+  const cx = W * 0.50;
+  const cy = H * 0.50;
+
+  const vegaFontSize = Math.round(FONT * 2.0 * scale);
+  const vegaY = cy - 11 * scale;
+  const vegaGap = vegaFontSize * 0.96;
+  const vegaText = "VEGA";
+  const vegaStartX = cx - ((vegaText.length - 1) * vegaGap) / 2;
+
+  const subFontSize = Math.round(FONT * 0.95 * scale);
+  const subY = cy + 25 * scale;
+  const subGap = subFontSize * 0.62;
+  const subText = "//idZero";
+  const subStartX = cx - ((subText.length - 1) * subGap) / 2;
+
+  const letters = [];
+  for (let i = 0; i < vegaText.length; i++) {
+    letters.push({
+      char: vegaText[i],
+      x: vegaStartX + i * vegaGap,
+      targetY: vegaY,
+      fontSize: vegaFontSize,
+      delay: i * 85 + Math.random() * 30,
+      duration: 1900 + Math.random() * 300,
+      fallSpeed: COLLAPSE_MIN + Math.random() * (COLLAPSE_MAX - COLLAPSE_MIN),
+      fallDelay: Math.random() * 110
+    });
+  }
+
+  for (let i = 0; i < subText.length; i++) {
+    const extraTight = i === 1 ? -subGap * 0.25 : 0;
+    letters.push({
+      char: subText[i],
+      x: subStartX + i * subGap + extraTight,
+      targetY: subY,
+      fontSize: subFontSize,
+      delay: 220 + i * 65 + Math.random() * 25,
+      duration: 1900 + Math.random() * 300,
+      fallSpeed: COLLAPSE_MIN + Math.random() * (COLLAPSE_MAX - COLLAPSE_MIN),
+      fallDelay: Math.random() * 110
+    });
+  }
+
+  return {
+    text: "VEGA //idZero",
+    cx,
+    cy,
+    subY,
+    scale,
+    vegaSpan: ((vegaText.length - 1) * vegaGap) / 2 + vegaFontSize * 0.35,
+    subSpan: ((subText.length - 1) * subGap) / 2 + subFontSize * 0.48,
+    letters
+  };
+}
+
+function createWordRain(word) {
+  const streams = [];
+  const left = Math.min(...word.letters.map(l => l.x)) - FONT;
+  const right = Math.max(...word.letters.map(l => l.x)) + FONT;
+  const count = Math.max(8, Math.floor((right - left) / (FONT * 0.8)));
+
+  for (let i = 0; i < count; i++) {
+    streams.push({
+      x: left + (right - left) * i / (count - 1),
+      y: -Math.random() * H,
+      speed: 0.65 + Math.random() * 0.75,
+      trail: 4 + Math.floor(Math.random() * 3)
+    });
+  }
+  return streams;
+}
+
+function drawWordRain(streams) {
+  for (const stream of streams) {
+    const headY = stream.y;
+    for (let j = stream.trail; j >= 1; j--) {
+      const y = headY - j * FONT;
+      if (y < -FONT || y > H + FONT) continue;
+      const alpha = 0.15 + (1 - j / (stream.trail + 1)) * 0.55;
+      drawChar(randomChar(), stream.x, y, alpha);
+    }
+    if (headY >= -FONT && headY <= H + FONT) {
+      drawChar(randomChar(), stream.x, headY, 1);
+    }
+    stream.y += stream.speed * FONT;
+  }
+}
+
+function getFormDuration(word) {
+  return Math.max(...word.letters.map(l => l.delay + l.duration));
+}
+
+function getSafeCollapseDuration() {
+  return ((H + FONT * 2) / (COLLAPSE_MIN * FONT)) * 16.67 + 200;
+}
+
+function createCycle(now) {
+  const idWord = makeWord("idZero", H * 0.35, W * 0.14);
+  const vegaWord = makeWord("Vega", H * 0.65, W * 0.84, true);
+  const centerEmblem = makeCenterEmblem();
+  const collapseSpan = getSafeCollapseDuration();
+
+  const idStart = now;
+  const idFormEnd = idStart + getFormDuration(idWord);
+  const idCollapseStart = idFormEnd + 400;
+
+  const vegaStart = idCollapseStart;
+  const vegaFormEnd = vegaStart + getFormDuration(vegaWord);
+  const vegaCollapseStart = vegaFormEnd + 400;
+  const vegaCollapseEnd = vegaCollapseStart + collapseSpan;
+
+  const centerStart = vegaCollapseEnd + 350;
+  const centerFormEnd = centerStart + getFormDuration(centerEmblem);
+  const centerCollapseStart = centerFormEnd + 500;
+  const centerCollapseEnd = centerCollapseStart + collapseSpan;
+
+  return {
+    idWord,
+    vegaWord,
+    centerEmblem,
+    idRain: createWordRain(idWord),
+    vegaRain: createWordRain(vegaWord),
+    centerRain: createWordRain(centerEmblem),
+    idStart,
+    idFormEnd,
+    idCollapseStart,
+    vegaStart,
+    vegaFormEnd,
+    vegaCollapseStart,
+    centerStart,
+    centerFormEnd,
+    centerCollapseStart,
+    end: centerCollapseEnd + 400
+  };
+}
+
+function easeOut(t) {
+  return 1 - Math.pow(1 - t, 3);
+}
+
+function drawWord(word, now, start, collapseStart) {
+  const isRedGlitch = now < manualGlitchUntil;
+  for (const letter of word.letters) {
+    const formTime = start + letter.delay;
+    const formEnd = formTime + letter.duration;
+    if (now < formTime) continue;
+
+    let y;
+    let char = letter.char;
+
+    if (now < formEnd) {
+      const progress = Math.min(1, (now - formTime) / letter.duration);
+      const eased = easeOut(progress);
+      y = -FONT + (word.y + FONT) * eased;
+      if (progress < 0.88) char = randomChar();
+      else if (isRedGlitch) char = randomChar();
+      const isSettlingGlitch = progress >= 0.88 && now - formEnd < 130;
+      drawWordChar(char, letter.x, y, 1, FONT, isSettlingGlitch, isRedGlitch);
+    } else if (now < collapseStart + letter.fallDelay) {
+      const isSettlingGlitch = now - formEnd < 130;
+      const drawCh = isRedGlitch ? randomChar() : letter.char;
+      drawWordChar(drawCh, letter.x, word.y, 1, FONT, isSettlingGlitch, isRedGlitch);
+    } else {
+      const fallStart = collapseStart + letter.fallDelay;
+      const elapsed = now - fallStart;
+      y = word.y + (elapsed / 16.67) * FONT * letter.fallSpeed;
+      if (y <= H + FONT) {
+        char = randomChar();
+        drawWordChar(char, letter.x, y, 1, FONT, false, isRedGlitch);
+      }
+    }
+  }
+}
+
+function drawCenterEmblem(emblem, now, start, collapseStart) {
+  let formedCount = 0;
+  const isRedGlitch = now < manualGlitchUntil;
+
+  for (const letter of emblem.letters) {
+    const formTime = start + letter.delay;
+    const formEnd = formTime + letter.duration;
+    if (now < formTime) continue;
+
+    let y;
+    let char = letter.char;
+
+    if (now < formEnd) {
+      const progress = Math.min(1, (now - formTime) / letter.duration);
+      const eased = easeOut(progress);
+      y = -FONT + (letter.targetY + FONT) * eased;
+      if (progress < 0.88) {
+        char = randomChar();
+      } else {
+        formedCount++;
+        if (isRedGlitch) char = randomChar();
+      }
+      const isSettlingGlitch = progress >= 0.88 && now - formEnd < 130;
+      drawWordChar(char, letter.x, y, 1, letter.fontSize, isSettlingGlitch, isRedGlitch);
+    } else if (now < collapseStart + letter.fallDelay) {
+      formedCount++;
+      const isSettlingGlitch = now - formEnd < 130;
+      const drawCh = isRedGlitch ? randomChar() : letter.char;
+      drawWordChar(drawCh, letter.x, letter.targetY, 1, letter.fontSize, isSettlingGlitch, isRedGlitch);
+    } else {
+      const fallStart = collapseStart + letter.fallDelay;
+      const elapsed = now - fallStart;
+      y = letter.targetY + (elapsed / 16.67) * FONT * letter.fallSpeed;
+      if (y <= H + FONT) {
+        char = randomChar();
+        drawWordChar(char, letter.x, y, 1, letter.fontSize, false, isRedGlitch);
+      }
+    }
+  }
+
+  if (formedCount >= emblem.letters.length && now < collapseStart) {
+    const s = emblem.scale;
+    const subY = emblem.subY;
+    const circleOffset = emblem.subSpan + 6 * s;
+    const outerEdge = Math.min(emblem.cx + emblem.vegaSpan, W - 28 * s);
+    const leftEdge = Math.max(emblem.cx - emblem.vegaSpan, 28 * s);
+
+    ctx.save();
+    ctx.strokeStyle = isRedGlitch ? GLITCH_RED : MATRIX_GREEN;
+    ctx.shadowColor = isRedGlitch ? GLITCH_RED : MATRIX_GREEN;
+    ctx.shadowBlur = isRedGlitch ? 16 : 6;
+    ctx.globalAlpha = 0.72;
+    ctx.lineWidth = 1.1;
+
+    const jitterX = isRedGlitch ? (Math.random() - 0.5) * 14 : 0;
+
+    if (leftEdge < emblem.cx - circleOffset - 4 * s) {
+      ctx.beginPath();
+      ctx.moveTo(leftEdge + jitterX, subY);
+      ctx.lineTo(emblem.cx - circleOffset - 4 * s + jitterX, subY);
+      ctx.stroke();
+    }
+
+    ctx.beginPath();
+    ctx.arc(emblem.cx - circleOffset + jitterX, subY, 3.2 * s, 0, Math.PI * 2);
+    ctx.stroke();
+
+    if (outerEdge > emblem.cx + circleOffset + 4 * s) {
+      ctx.beginPath();
+      ctx.moveTo(emblem.cx + circleOffset + 4 * s + jitterX, subY);
+      ctx.lineTo(outerEdge + jitterX, subY);
+      ctx.stroke();
+    }
+
+    ctx.beginPath();
+    ctx.arc(emblem.cx + circleOffset + jitterX, subY, 3.2 * s, 0, Math.PI * 2);
+    ctx.stroke();
+
+    for (let k = 0; k < 4; k++) {
+      const sx = outerEdge + (6 + k * 5 * s) + jitterX;
+      if (sx > W - 12 * s) break;
+      ctx.beginPath();
+      ctx.moveTo(sx - 2 * s, subY + 4 * s);
+      ctx.lineTo(sx + 2 * s, subY - 2 * s);
+      ctx.lineWidth = Math.max(1.1, (1.8 - k * 0.2) * s);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+}
+
+function drawFormation(now) {
+  if (!cycle) {
+    if (now >= nextCycle) {
+      cycle = createCycle(now);
+    } else {
+      return;
+    }
+  }
+
+  const c = cycle;
+  if (now >= c.idStart) {
+    drawWord(c.idWord, now, c.idStart, c.idCollapseStart);
+    if (now < c.idFormEnd) drawWordRain(c.idRain);
+  }
+  if (now >= c.vegaStart) {
+    drawWord(c.vegaWord, now, c.vegaStart, c.vegaCollapseStart);
+    if (now < c.vegaFormEnd) drawWordRain(c.vegaRain);
+  }
+  if (now >= c.centerStart) {
+    drawCenterEmblem(c.centerEmblem, now, c.centerStart, c.centerCollapseStart);
+    if (now < c.centerFormEnd) drawWordRain(c.centerRain);
+  }
+  if (now >= c.end) {
+    cycle = createCycle(now);
+  }
+}
+
+function animate(now) {
+  ctx.fillStyle = "rgba(2,4,3,0.16)";
+  ctx.fillRect(0, 0, W, H);
+
+  drawJpRain();
+  drawGhostRain();
+  drawEdgeRain();
+  drawRandomRain();
+  drawBinaryRain();
+  drawExtraRain();
+  drawSweepPulse();
+  drawFormation(now);
+  drawFiveTapGlitchOverlay(now);
+  drawRipples(now);
+
+  requestAnimationFrame(animate);
+}
+
+nextCycle = performance.now() + 3000;
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>
